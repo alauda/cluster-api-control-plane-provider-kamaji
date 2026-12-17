@@ -15,7 +15,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/component-base/featuregate"
 	capiv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1" //nolint:staticcheck,nolintlint // TODO: migrate to v1beta2
@@ -25,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -43,7 +45,9 @@ type KamajiControlPlaneReconciler struct {
 	MaxConcurrentReconciles       int
 	DynamicInfrastructureClusters sets.Set[string]
 
-	client client.Client
+	client        client.Client
+	apiReader     client.Reader
+	localTCPWatch bool
 }
 
 //+kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=kamajicontrolplanes,verbs=get;list;watch;create;update;patch;delete
@@ -51,7 +55,7 @@ type KamajiControlPlaneReconciler struct {
 //+kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=kamajicontrolplanes/finalizers,verbs=update
 //+kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters,verbs=get;list;watch
 
-func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) { //nolint:funlen,cyclop,maintidx,gocognit,gocyclo
+func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, reconcileErr error) { //nolint:funlen,cyclop,maintidx,gocognit,gocyclo,nonamedreturns
 	var err error
 
 	now, log := time.Now(), ctrllog.FromContext(ctx)
@@ -71,6 +75,11 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 		return ctrl.Result{}, err //nolint:wrapcheck
 	}
+
+	if needsTCPCleanup(&kcp) {
+		return r.cleanupTenantTCP(ctx, &kcp)
+	}
+
 	// The ControlPlane must have an OwnerReference set from the Cluster controller, waiting for this condition:
 	// https://cluster-api.sigs.k8s.io/developer/architecture/controllers/control-plane.html#relationship-to-other-cluster-api-types
 	if len(kcp.GetOwnerReferences()) == 0 {
@@ -103,22 +112,49 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 
+	target, err := localTCPNamespace(&kcp)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	// Handling finalizer for external deployment:
 	// in case of ExternalClusterReference the remote TCP must be deleted.
 	if kcp.DeletionTimestamp != nil {
 		return ctrl.Result{}, r.handleDeletion(ctx, kcp)
 	}
 
+	// Never create a tenant TCP until cleanup is protected by a persisted finalizer.
+	if target != kcp.Namespace && controllerutil.AddFinalizer(&kcp, tcpCleanupFinalizer) {
+		err = r.client.Update(ctx, &kcp)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("persist TCP cleanup finalizer: %w", err)
+		}
+
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+
 	// Extracting conditions, used to update the KamajiControlPlane ones upon the end of the reconciliation.
 	conditions := kcp.Status.Conditions
 
+	var notReady error
+
 	defer func() {
+		if notReady != nil {
+			TrackConditionType(&conditions, kcpv1alpha1.KamajiControlPlaneReadyConditionType, kcp.Generation, func() error { return notReady })
+		}
+
 		deferErr := r.updateKamajiControlPlaneStatus(ctx, &kcp, func() {
 			kcp.Status.Conditions = conditions
+			if notReady != nil {
+				kcp.Status.Ready = false
+			}
 		})
 
 		if deferErr != nil {
-			log.Error(err, "unable to update kcpv1alpha1.KamajiControlPlane conditions")
+			log.Error(deferErr, "unable to update kcpv1alpha1.KamajiControlPlane conditions")
+
+			if reconcileErr == nil {
+				result, reconcileErr = ctrl.Result{}, deferErr
+			}
 		}
 	}()
 	// When ExternalClusterReference feature is enabled, we need to interact with a different API endpoint
@@ -150,9 +186,25 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 	TrackConditionType(&conditions, kcpv1alpha1.TenantControlPlaneCreatedConditionType, kcp.Generation, func() error {
 		tcp, err = r.createOrUpdateTenantControlPlane(ctx, remoteClient, cluster, kcp)
+		if err == nil && target != kcp.Namespace && tcp.Status.ControlPlaneEndpoint != "" {
+			// Validate before publishing the endpoint or initializing the KCP.
+			err = r.validateTenantSnapshot(ctx, &kcp, tcp)
+		}
 
 		return err
 	})
+
+	if err != nil && target != kcp.Namespace {
+		notReady = err
+	}
+
+	if goerrors.Is(err, errTenantTCPTerminating) {
+		return ctrl.Result{RequeueAfter: tcpRetryInterval}, nil
+	}
+
+	if goerrors.Is(err, ErrEnqueueBack) {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
 
 	if err != nil {
 		log.Error(err, "unable to create or update the TenantControlPlane instance")
@@ -176,6 +228,10 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// there's no need to start the requeue with error logging, the Infrastructure Provider will react once the address
 	// is available and assigned to the managed TenantControlPlane resource.
 	if err != nil {
+		if target != kcp.Namespace {
+			notReady = err
+		}
+
 		log.Info(err.Error() + ", enqueuing back")
 
 		return ctrl.Result{RequeueAfter: time.Second}, nil
@@ -243,6 +299,10 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	if tcp.Status.Kubernetes.Version.Status == nil {
+		if target != kcp.Namespace {
+			notReady = goerrors.New("tenant TCP Kubernetes version status is not available")
+		}
+
 		log.Info("kamajiv1alpha1.TenantControlPlane is not yet initialized, enqueuing back")
 
 		return ctrl.Result{RequeueAfter: time.Second}, nil
@@ -299,8 +359,6 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return err
 	})
 
-	var result ctrl.Result
-
 	TrackConditionType(&conditions, kcpv1alpha1.KubeadmResourcesCreatedReadyConditionType, kcp.Generation, func() error {
 		err = r.createRequiredResources(ctx, remoteClient, cluster, kcp, tcp)
 
@@ -308,6 +366,16 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 	})
 
 	if err != nil {
+		notReady = err
+		if goerrors.Is(err, errTenantSnapshot) {
+			// The TCP may have changed since the first ownership check.
+			TrackConditionType(&conditions, kcpv1alpha1.TenantControlPlaneCreatedConditionType, kcp.Generation, func() error { return err })
+		}
+
+		if goerrors.Is(err, errTenantTCPTerminating) {
+			return ctrl.Result{RequeueAfter: tcpRetryInterval}, nil
+		}
+
 		if goerrors.Is(err, ErrEnqueueBack) {
 			log.Info(err.Error())
 
@@ -348,14 +416,75 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 	log.Info("reconciliation completed", "duration", time.Since(now).String())
 
+	// An ECR-only installation may gain a local Kamaji CRD after startup.
+	// Until the next restart there is no local watch to report status changes.
+	if remoteClient == nil && !r.localTCPWatch {
+		return ctrl.Result{RequeueAfter: tcpPollInterval}, nil
+	}
+
 	return result, nil
 }
 
-func (r *KamajiControlPlaneReconciler) updateKamajiControlPlaneStatus(ctx context.Context, kcp *kcpv1alpha1.KamajiControlPlane, modifierFn func()) error {
+// SetupWithManager sets up the controller with the Manager.
+func (r *KamajiControlPlaneReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, channel chan event.GenericEvent) error {
+	r.client = mgr.GetClient()
+	r.apiReader = mgr.GetAPIReader()
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
+		For(&kcpv1alpha1.KamajiControlPlane{}, builder.WithPredicates(predicate.NewPredicateFuncs(func(object client.Object) bool {
+			return len(object.GetOwnerReferences()) > 0 || needsTCPCleanup(object)
+		}))).
+		Owns(&corev1.Secret{}).
+		WatchesRawSource(source.Channel(channel, &handler.EnqueueRequestForObject{})).
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
+		WithEventFilter(predicate.Or(predicates.ResourceNotPaused(mgr.GetScheme(), ctrl.LoggerFrom(ctx)), predicate.NewPredicateFuncs(needsTCPCleanup)))
+
+	available, err := discoverLocalTCP(mgr.GetConfig())
+	if err != nil {
+		return err
+	}
+
+	r.localTCPWatch = available
+	if available {
+		ctrlBuilder = ctrlBuilder.Owns(&kamajiv1alpha1.TenantControlPlane{}).
+			Watches(&kamajiv1alpha1.TenantControlPlane{}, handler.EnqueueRequestsFromMapFunc(r.tenantTCPRequests))
+	}
+
+	//nolint:wrapcheck
+	return ctrlBuilder.Complete(r)
+}
+
+// client-go v0.35.2 treats context deadlines as backoff exhaustion and
+// returns the previous conflict (possibly nil). Preserve the operation error.
+func retryTCPConflict(fn func() error) error {
+	var lastErr error
+
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := r.client.Get(ctx, types.NamespacedName{Name: kcp.Name, Namespace: kcp.Namespace}, kcp); err != nil {
+		lastErr = fn()
+
+		return lastErr
+	})
+
+	if lastErr != nil {
+		return lastErr
+	}
+
+	return err //nolint:wrapcheck
+}
+
+func (r *KamajiControlPlaneReconciler) updateKamajiControlPlaneStatus(ctx context.Context, kcp *kcpv1alpha1.KamajiControlPlane, modifierFn func()) error {
+	err := retryTCPConflict(func() error {
+		current := &kcpv1alpha1.KamajiControlPlane{}
+
+		err := r.client.Get(ctx, client.ObjectKeyFromObject(kcp), current)
+		if err != nil {
 			return err //nolint:wrapcheck
 		}
+
+		if current.UID != kcp.UID {
+			return fmt.Errorf("KCP %s was replaced before status update", client.ObjectKeyFromObject(kcp))
+		}
+
+		*kcp = *current
 
 		modifierFn()
 
@@ -368,27 +497,26 @@ func (r *KamajiControlPlaneReconciler) updateKamajiControlPlaneStatus(ctx contex
 	return nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
-func (r *KamajiControlPlaneReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, channel chan event.GenericEvent) error {
-	r.client = mgr.GetClient()
-	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
-		For(&kcpv1alpha1.KamajiControlPlane{}, builder.WithPredicates(predicate.NewPredicateFuncs(func(object client.Object) bool {
-			return len(object.GetOwnerReferences()) > 0
-		}))).
-		Owns(&corev1.Secret{}).
-		WatchesRawSource(source.Channel(channel, &handler.EnqueueRequestForObject{})).
-		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
-		WithEventFilter(predicates.ResourceNotPaused(mgr.GetScheme(), ctrl.LoggerFrom(ctx)))
-
-	cs, csErr := kubernetes.NewForConfig(mgr.GetConfig())
-	if csErr != nil {
-		return goerrors.Wrap(csErr, "cannot create Kubernetes Client-set")
+func discoverLocalTCP(config *rest.Config) (bool, error) {
+	discover, err := discovery.NewDiscoveryClientForConfig(config)
+	if err != nil {
+		return false, fmt.Errorf("create discovery client: %w", err)
 	}
 
-	if _, rsErr := cs.Discovery().ServerResourcesForGroupVersion(kamajiv1alpha1.GroupVersion.String()); rsErr == nil {
-		ctrlBuilder = ctrlBuilder.Owns(&kamajiv1alpha1.TenantControlPlane{})
+	resources, err := discover.ServerResourcesForGroupVersion(kamajiv1alpha1.GroupVersion.String())
+	if errors.IsNotFound(err) {
+		return false, nil
 	}
 
-	//nolint:wrapcheck
-	return ctrlBuilder.Complete(r)
+	if err != nil {
+		return false, fmt.Errorf("discover local TenantControlPlane: %w", err)
+	}
+
+	for _, resource := range resources.APIResources {
+		if resource.Name == "tenantcontrolplanes" {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
