@@ -1,0 +1,47 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tcp-namespace
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+    - apiGroups: ["controlplane.cluster.x-k8s.io"]
+      apiVersions: ["v1alpha1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["kamajicontrolplanes"]
+  variables:
+  - name: key
+    expression: "'cpaas.io/tcp-namespace'"
+  - name: explicit
+    expression: has(object.metadata.annotations) && variables.key in object.metadata.annotations
+  - name: targetNS
+    expression: >-
+      variables.explicit ? object.metadata.annotations[variables.key] : object.metadata.namespace
+  - name: oldTargetNS
+    expression: >-
+      has(oldObject.metadata.annotations) && variables.key in oldObject.metadata.annotations
+      ? oldObject.metadata.annotations[variables.key] : oldObject.metadata.namespace
+  validations:
+  - expression: oldObject == null || variables.targetNS == variables.oldTargetNS
+    message: The effective cpaas.io/tcp-namespace is immutable.
+  - expression: >-
+      !variables.explicit || !has(object.spec) || !has(object.spec.deployment) ||
+      !has(object.spec.deployment.externalClusterReference)
+    message: cpaas.io/tcp-namespace cannot be combined with spec.deployment.externalClusterReference.
+  - expression: >-
+      variables.targetNS == object.metadata.namespace ||
+      (object.metadata.namespace == 'cpaas-system' &&
+       variables.targetNS == 'hcp-' + object.metadata.name &&
+       size(variables.targetNS) <= 63 &&
+       variables.targetNS.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'))
+    message: Cross-namespace cpaas.io/tcp-namespace requires a KCP in cpaas-system and a valid namespace named hcp-<KCP name>.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tcp-namespace
+spec:
+  policyName: tcp-namespace
+  validationActions: [Deny]

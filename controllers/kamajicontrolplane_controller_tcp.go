@@ -12,7 +12,7 @@ import (
 	kamajiv1alpha1 "github.com/clastix/kamaji/api/v1alpha1"
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/util/retry"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	capiv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1" //nolint:staticcheck,nolintlint // TODO: migrate to v1beta2
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,37 +25,68 @@ import (
 
 var ErrUnsupportedCertificateSAN = errors.New("a certificate SAN must be made of host only with no port")
 
-//+kubebuilder:rbac:groups=kamaji.clastix.io,resources=tenantcontrolplanes,verbs=get;list;watch;create;update
+var errTenantTCPTerminating = errors.New("tenant TCP is terminating")
+
+//+kubebuilder:rbac:groups=kamaji.clastix.io,resources=tenantcontrolplanes,verbs=get;list;watch;create;update;delete
 
 //nolint:funlen,gocognit,cyclop,maintidx,gocyclo
 func (r *KamajiControlPlaneReconciler) createOrUpdateTenantControlPlane(ctx context.Context, remoteClient client.Client, cluster capiv1beta1.Cluster, kcp kcpv1alpha1.KamajiControlPlane) (*kamajiv1alpha1.TenantControlPlane, error) {
-	tcp := &kamajiv1alpha1.TenantControlPlane{}
-	tcp.Name = kcp.GetName()
-	tcp.Namespace = kcp.GetNamespace()
+	target, err := localTCPNamespace(&kcp)
+	if err != nil {
+		return nil, err
+	}
 
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		k8sClient := r.client
+	tenant := target != kcp.Namespace
 
-		var isDelegatedExternally bool
+	k8sClient, name := r.client, kcp.Name
+	if remoteClient != nil {
+		k8sClient = remoteClient
+		name, target = externalclusterreference.GenerateRemoteTenantControlPlaneNames(kcp)
+	}
 
-		if isDelegatedExternally = remoteClient != nil; isDelegatedExternally {
-			k8sClient = remoteClient
-			tcp.Name, tcp.Namespace = externalclusterreference.GenerateRemoteTenantControlPlaneNames(kcp)
-		}
+	var tcp *kamajiv1alpha1.TenantControlPlane
+
+	err = retryTCPConflict(func() error {
+		tcp = &kamajiv1alpha1.TenantControlPlane{}
+		tcp.Name, tcp.Namespace = name, target
 
 		_, scopeErr := controllerutil.CreateOrUpdate(ctx, k8sClient, tcp, func() error {
+			switch {
+			case tenant && tcp.ResourceVersion == "":
+				sourceErr := r.validateTCPSource(ctx, &kcp, target)
+				if sourceErr != nil {
+					return sourceErr
+				}
+			case tenant:
+				ownershipErr := checkTenantTCP(&kcp, tcp, target)
+				if ownershipErr != nil {
+					return ownershipErr
+				}
+
+				if tcp.DeletionTimestamp != nil {
+					return errTenantTCPTerminating
+				}
+			case remoteClient == nil && hasTCPSource(tcp) && !metav1.IsControlledBy(tcp, &kcp):
+				return fmt.Errorf("cannot adopt tenant TCP %s/%s as a local TCP", target, name)
+			}
 			if tcp.Annotations == nil {
 				tcp.Annotations = make(map[string]string)
 			}
 
 			for k, v := range kcp.Annotations {
-				if k == corev1.LastAppliedConfigAnnotation {
+				switch k {
+				case corev1.LastAppliedConfigAnnotation, tcpNamespaceAnnotation, sourceNamespace, sourceName, sourceUID:
 					continue
 				}
 
 				tcp.Annotations[k] = v
 			}
 
+			if tenant {
+				tcp.Annotations[sourceNamespace] = kcp.Namespace
+				tcp.Annotations[sourceName] = kcp.Name
+				tcp.Annotations[sourceUID] = string(kcp.UID)
+			}
 			tcp.Labels = kcp.Labels
 
 			if kubeconfigSecretKey := kcp.Annotations[kamajiv1alpha1.KubeconfigSecretKeyAnnotation]; kubeconfigSecretKey != "" {
@@ -260,7 +291,7 @@ func (r *KamajiControlPlaneReconciler) createOrUpdateTenantControlPlane(ctx cont
 				}
 			}
 
-			if !isDelegatedExternally {
+			if remoteClient == nil && !tenant {
 				return controllerutil.SetControllerReference(&kcp, tcp, k8sClient.Scheme())
 			}
 

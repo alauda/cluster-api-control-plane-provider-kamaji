@@ -1,0 +1,9 @@
+nameReference:
+- group: admissionregistration.k8s.io
+  version: v1
+  kind: ValidatingAdmissionPolicy
+  fieldSpecs:
+  - group: admissionregistration.k8s.io
+    version: v1
+    kind: ValidatingAdmissionPolicyBinding
+    path: spec/policyName
