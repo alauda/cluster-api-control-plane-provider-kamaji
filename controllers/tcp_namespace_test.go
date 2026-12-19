@@ -12,6 +12,7 @@ import (
 	. "github.com/onsi/gomega" //nolint:revive
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -111,9 +112,10 @@ func TestTenantTCPPartialProbes(t *testing.T) {
 	kcp.Spec.ApiServer.Probes = startup
 	reconcile(&kamaji.ControlPlaneProbes{APIServer: startup})
 	kcp.Spec.Deployment.Probes = defaults
+	kcp.Spec.ControllerManager.Probes = startup
 	kcp.Spec.Scheduler.Probes = startup
-	reconcile(&kamaji.ControlPlaneProbes{Liveness: defaults.Liveness, APIServer: startup, Scheduler: startup})
-	kcp.Spec.ApiServer.Probes, kcp.Spec.Scheduler.Probes = nil, nil
+	reconcile(&kamaji.ControlPlaneProbes{Liveness: defaults.Liveness, APIServer: startup, ControllerManager: startup, Scheduler: startup})
+	kcp.Spec.ApiServer.Probes, kcp.Spec.ControllerManager.Probes, kcp.Spec.Scheduler.Probes = nil, nil, nil
 	reconcile(&kamaji.ControlPlaneProbes{Liveness: defaults.Liveness})
 	kcp.Spec.Deployment.Probes = nil
 	reconcile(nil)
@@ -303,14 +305,24 @@ func TestTenantTCPNamespaceIsClusterName(t *testing.T) {
 }
 
 func TestTenantTCPRejectsDifferentClusterName(t *testing.T) {
-	check := NewWithT(t)
+	check, ctx := NewWithT(t), t.Context()
 	builder, kcp, cluster := tenantFixture(t)
 	cluster.Name = "different"
 	kcp.OwnerReferences[0].Name = cluster.Name
 	api := builder.WithObjects(kcp, cluster).Build()
 	reconciler := &KamajiControlPlaneReconciler{client: api, apiReader: api}
-	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(kcp)})
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(kcp)})
 	check.Expect(err).To(MatchError(ContainSubstring("must match owning Cluster")))
+
+	check.Expect(api.Get(ctx, client.ObjectKeyFromObject(kcp), kcp)).To(Succeed())
+	check.Expect(kcp.Finalizers).To(BeEmpty())
+	check.Expect(kcp.Status.Ready).To(BeFalse())
+	check.Expect(meta.IsStatusConditionFalse(kcp.Status.Conditions, string(kcpv1.TenantControlPlaneCreatedConditionType))).To(BeTrue())
+	check.Expect(meta.IsStatusConditionFalse(kcp.Status.Conditions, string(kcpv1.KamajiControlPlaneReadyConditionType))).To(BeTrue())
+
+	list := &kamaji.TenantControlPlaneList{}
+	check.Expect(api.List(ctx, list)).To(Succeed())
+	check.Expect(list.Items).To(BeEmpty())
 }
 
 func TestTenantTCPCompatibility(t *testing.T) {

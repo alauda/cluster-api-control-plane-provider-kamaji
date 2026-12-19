@@ -48,11 +48,15 @@ func localTCPNamespace(kcp *v1alpha1.KamajiControlPlane) (string, error) {
 	}
 
 	if kcp.Namespace != platformNamespace || target != kcp.Name || len(validation.IsDNS1123Label(target)) != 0 ||
-		target == "default" || strings.HasPrefix(target, "kube-") {
+		isReservedTenantNamespace(target) {
 		return "", fmt.Errorf("invalid TCP target %q for %s/%s", target, kcp.Namespace, kcp.Name)
 	}
 
 	return target, nil
+}
+
+func isReservedTenantNamespace(namespace string) bool {
+	return namespace == metav1.NamespaceDefault || strings.HasPrefix(namespace, "kube-")
 }
 
 // Even partial source metadata can indicate a tenant TCP whose ownership

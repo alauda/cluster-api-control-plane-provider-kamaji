@@ -54,7 +54,7 @@ func TestTCPAdmission(t *testing.T) {
 
 	// Admission plugins discover new policies and bindings asynchronously.
 	err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
-		err := api.Create(ctx, newAdmissionKCP(admissionPlatform, "probe", admissionTarget("hcp-wrong"), false), client.DryRunAll)
+		err := api.Create(ctx, newAdmissionKCP(admissionPlatform, "probe", admissionTarget("unrelated"), false), client.DryRunAll)
 		if admissionDenied(err) {
 			return true, nil
 		}
