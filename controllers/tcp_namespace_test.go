@@ -12,6 +12,7 @@ import (
 	. "github.com/onsi/gomega" //nolint:revive
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -26,7 +27,7 @@ import (
 
 const (
 	testClusterName     = "demo"
-	testTenantNamespace = "hcp-" + testClusterName
+	testTenantNamespace = testClusterName
 )
 
 func tenantFixture(t *testing.T) (*fake.ClientBuilder, *kcpv1.KamajiControlPlane, *capi.Cluster) {
@@ -91,6 +92,33 @@ func TestTenantTCPProvision(t *testing.T) {
 	updated, err := reconciler.createOrUpdateTenantControlPlane(ctx, nil, *cluster, *kcp)
 	check.Expect(err).NotTo(HaveOccurred())
 	check.Expect(updated.Spec.ControlPlane.Deployment.Replicas).To(HaveValue(Equal(int32(3))))
+}
+
+func TestTenantTCPPartialProbes(t *testing.T) {
+	check, ctx := NewWithT(t), t.Context()
+	builder, kcp, cluster := tenantFixture(t)
+	kcp.Finalizers = []string{tcpCleanupFinalizer}
+	api := builder.WithObjects(kcp, cluster).Build()
+	reconciler := &KamajiControlPlaneReconciler{client: api, apiReader: api}
+	reconcile := func(want *kamaji.ControlPlaneProbes) {
+		t.Helper()
+		tcp, err := reconciler.createOrUpdateTenantControlPlane(ctx, nil, *cluster, *kcp)
+		check.Expect(err).NotTo(HaveOccurred())
+		check.Expect(tcp.Spec.ControlPlane.Deployment.Probes).To(Equal(want))
+	}
+
+	startup := &kamaji.ProbeSet{Startup: &kamaji.ProbeSpec{FailureThreshold: ptr.To(int32(36))}}
+	defaults := &kamaji.ProbeSet{Liveness: &kamaji.ProbeSpec{TimeoutSeconds: ptr.To(int32(10))}}
+	kcp.Spec.ApiServer.Probes = startup
+	reconcile(&kamaji.ControlPlaneProbes{APIServer: startup})
+	kcp.Spec.Deployment.Probes = defaults
+	kcp.Spec.ControllerManager.Probes = startup
+	kcp.Spec.Scheduler.Probes = startup
+	reconcile(&kamaji.ControlPlaneProbes{Liveness: defaults.Liveness, APIServer: startup, ControllerManager: startup, Scheduler: startup})
+	kcp.Spec.ApiServer.Probes, kcp.Spec.ControllerManager.Probes, kcp.Spec.Scheduler.Probes = nil, nil, nil
+	reconcile(&kamaji.ControlPlaneProbes{Liveness: defaults.Liveness})
+	kcp.Spec.Deployment.Probes = nil
+	reconcile(nil)
 }
 
 func TestTenantTCPFinalizerFailure(t *testing.T) {
@@ -264,15 +292,50 @@ func TestTenantTCPCleanupGuards(t *testing.T) {
 	}
 }
 
+func TestTenantTCPNamespaceIsClusterName(t *testing.T) {
+	check := NewWithT(t)
+	_, kcp, _ := tenantFixture(t)
+	check.Expect(localTCPNamespace(kcp)).To(Equal(testClusterName))
+	for _, name := range []string{"default", "kube-system", "kube-public", "kube-node-lease", "invalid.name"} {
+		kcp.Name = name
+		kcp.Annotations[tcpNamespaceAnnotation] = name
+		_, err := localTCPNamespace(kcp)
+		check.Expect(err).To(HaveOccurred(), name)
+	}
+}
+
+func TestTenantTCPRejectsDifferentClusterName(t *testing.T) {
+	check, ctx := NewWithT(t), t.Context()
+	builder, kcp, cluster := tenantFixture(t)
+	cluster.Name = "different"
+	kcp.OwnerReferences[0].Name = cluster.Name
+	api := builder.WithObjects(kcp, cluster).Build()
+	reconciler := &KamajiControlPlaneReconciler{client: api, apiReader: api}
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(kcp)})
+	check.Expect(err).To(MatchError(ContainSubstring("must match owning Cluster")))
+
+	check.Expect(api.Get(ctx, client.ObjectKeyFromObject(kcp), kcp)).To(Succeed())
+	check.Expect(kcp.Finalizers).To(BeEmpty())
+	check.Expect(kcp.Status.Ready).To(BeFalse())
+	check.Expect(meta.IsStatusConditionFalse(kcp.Status.Conditions, string(kcpv1.TenantControlPlaneCreatedConditionType))).To(BeTrue())
+	check.Expect(meta.IsStatusConditionFalse(kcp.Status.Conditions, string(kcpv1.KamajiControlPlaneReadyConditionType))).To(BeTrue())
+
+	list := &kamaji.TenantControlPlaneList{}
+	check.Expect(api.List(ctx, list)).To(Succeed())
+	check.Expect(list.Items).To(BeEmpty())
+}
+
 func TestTenantTCPCompatibility(t *testing.T) {
 	check, ctx := NewWithT(t), t.Context()
 	builder, kcp, cluster := tenantFixture(t)
 	api := builder.Build()
 	reconciler := &KamajiControlPlaneReconciler{client: api, apiReader: api}
 
-	for _, value := range []string{"", "wrong", "hcp-other"} {
+	for _, value := range []string{"", "wrong", "hcp-demo"} {
 		kcp.Annotations[tcpNamespaceAnnotation] = value
-		_, err := reconciler.createOrUpdateTenantControlPlane(ctx, nil, *cluster, *kcp)
+		_, err := localTCPNamespace(kcp)
+		check.Expect(err).To(HaveOccurred())
+		_, err = reconciler.createOrUpdateTenantControlPlane(ctx, nil, *cluster, *kcp)
 		check.Expect(err).To(HaveOccurred())
 	}
 

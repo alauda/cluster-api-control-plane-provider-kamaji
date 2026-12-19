@@ -6,6 +6,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	kamaji "github.com/clastix/kamaji/api/v1alpha1"
@@ -46,11 +47,16 @@ func localTCPNamespace(kcp *v1alpha1.KamajiControlPlane) (string, error) {
 		return kcp.Namespace, nil
 	}
 
-	if kcp.Namespace != platformNamespace || target != "hcp-"+kcp.Name || len(validation.IsDNS1123Label(target)) != 0 {
+	if kcp.Namespace != platformNamespace || target != kcp.Name || len(validation.IsDNS1123Label(target)) != 0 ||
+		isReservedTenantNamespace(target) {
 		return "", fmt.Errorf("invalid TCP target %q for %s/%s", target, kcp.Namespace, kcp.Name)
 	}
 
 	return target, nil
+}
+
+func isReservedTenantNamespace(namespace string) bool {
+	return namespace == metav1.NamespaceDefault || strings.HasPrefix(namespace, "kube-")
 }
 
 // Even partial source metadata can indicate a tenant TCP whose ownership

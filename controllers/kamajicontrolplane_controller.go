@@ -122,22 +122,18 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, r.handleDeletion(ctx, kcp)
 	}
 
-	// Never create a tenant TCP until cleanup is protected by a persisted finalizer.
-	if target != kcp.Namespace && controllerutil.AddFinalizer(&kcp, tcpCleanupFinalizer) {
-		err = r.client.Update(ctx, &kcp)
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("persist TCP cleanup finalizer: %w", err)
-		}
-
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
-
 	// Extracting conditions, used to update the KamajiControlPlane ones upon the end of the reconciliation.
 	conditions := kcp.Status.Conditions
 
 	var notReady error
 
+	updateStatus := true
+
 	defer func() {
+		if !updateStatus {
+			return
+		}
+
 		if notReady != nil {
 			TrackConditionType(&conditions, kcpv1alpha1.KamajiControlPlaneReadyConditionType, kcp.Generation, func() error { return notReady })
 		}
@@ -148,7 +144,6 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 				kcp.Status.Ready = false
 			}
 		})
-
 		if deferErr != nil {
 			log.Error(deferErr, "unable to update kcpv1alpha1.KamajiControlPlane conditions")
 
@@ -157,6 +152,27 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 			}
 		}
 	}()
+
+	if target != kcp.Namespace && target != cluster.Name {
+		err = fmt.Errorf("TCP namespace %q must match owning Cluster %q", target, cluster.Name)
+		notReady = err
+
+		TrackConditionType(&conditions, kcpv1alpha1.TenantControlPlaneCreatedConditionType, kcp.Generation, func() error { return err })
+
+		return ctrl.Result{}, err
+	}
+
+	// Never create a tenant TCP until cleanup is protected by a persisted finalizer.
+	if target != kcp.Namespace && controllerutil.AddFinalizer(&kcp, tcpCleanupFinalizer) {
+		updateStatus = false
+
+		err = r.client.Update(ctx, &kcp)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("persist TCP cleanup finalizer: %w", err)
+		}
+
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
 	// When ExternalClusterReference feature is enabled, we need to interact with a different API endpoint
 	// to deploy and read the resulting Tenant Control Plane: in the case of nil value, it means we're targeting
 	// the same management cluster, so no extra quirks are required.

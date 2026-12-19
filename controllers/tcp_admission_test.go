@@ -54,7 +54,7 @@ func TestTCPAdmission(t *testing.T) {
 
 	// Admission plugins discover new policies and bindings asynchronously.
 	err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
-		err := api.Create(ctx, newAdmissionKCP(admissionPlatform, "probe", admissionTarget("hcp-wrong"), false), client.DryRunAll)
+		err := api.Create(ctx, newAdmissionKCP(admissionPlatform, "probe", admissionTarget("unrelated"), false), client.DryRunAll)
 		if admissionDenied(err) {
 			return true, nil
 		}
@@ -74,11 +74,14 @@ func TestTCPAdmission(t *testing.T) {
 		remote           bool
 	}{
 		{admissionPlatform, "empty", "", false},
-		{admissionPlatform, "other-tenant", "hcp-unrelated", false},
-		{untrusted, "test", "hcp-test", false},
-		{admissionPlatform, "invalid.name", "hcp-invalid.name", false},
-		{admissionPlatform, strings.Repeat("a", 60), "hcp-" + strings.Repeat("a", 60), false},
-		{admissionPlatform, "remote", "hcp-remote", true},
+		{admissionPlatform, "other-tenant", "unrelated", false},
+		{admissionPlatform, "prefixed", "hcp-prefixed", false},
+		{admissionPlatform, "kube-system", "kube-system", false},
+		{admissionPlatform, "default", "default", false},
+		{untrusted, "test", "test", false},
+		{admissionPlatform, "invalid.name", "invalid.name", false},
+		{admissionPlatform, strings.Repeat("a", 64), strings.Repeat("a", 64), false},
+		{admissionPlatform, "remote", "remote", true},
 		{untrusted, "remote-self", untrusted, true},
 	} {
 		t.Run("deny-create-"+test.name, func(t *testing.T) {
@@ -94,8 +97,8 @@ func TestTCPAdmission(t *testing.T) {
 	external.SetAnnotations(admissionTarget(untrusted))
 	check.Expect(api.Update(ctx, external)).To(MatchError(ContainSubstring("externalClusterReference")))
 
-	maxName := strings.Repeat("a", 59)
-	check.Expect(api.Create(ctx, newAdmissionKCP(admissionPlatform, maxName, admissionTarget("hcp-"+maxName), false))).To(Succeed())
+	maxName := strings.Repeat("a", 63)
+	check.Expect(api.Create(ctx, newAdmissionKCP(admissionPlatform, maxName, admissionTarget(maxName), false))).To(Succeed())
 
 	testTCPAdmissionUpdates(t, api)
 }
@@ -103,7 +106,7 @@ func TestTCPAdmission(t *testing.T) {
 func testTCPAdmissionUpdates(t *testing.T, api client.Client) {
 	t.Helper()
 
-	const demoTarget = "hcp-demo"
+	const demoTarget = "demo"
 
 	check, ctx := NewWithT(t), t.Context()
 	denyTargetChange := func(obj *unstructured.Unstructured, annotations map[string]string) {
@@ -124,12 +127,12 @@ func testTCPAdmissionUpdates(t *testing.T, api client.Client) {
 	check.Expect(api.Update(ctx, local)).To(Succeed())
 	local.SetAnnotations(nil)
 	check.Expect(api.Update(ctx, local)).To(Succeed())
-	denyTargetChange(local, admissionTarget("hcp-local"))
+	denyTargetChange(local, admissionTarget("local"))
 
 	tenant := newAdmissionKCP(admissionPlatform, "demo", admissionTarget(demoTarget), false)
 	check.Expect(api.Create(ctx, tenant)).To(Succeed())
 	denyTargetChange(tenant, nil)
-	denyTargetChange(tenant, admissionTarget("hcp-other"))
+	denyTargetChange(tenant, admissionTarget("other"))
 	check.Expect(unstructured.SetNestedField(tenant.Object, int64(3), "spec", "replicas")).To(Succeed())
 	check.Expect(api.Update(ctx, tenant)).To(Succeed())
 	tenant.SetAnnotations(map[string]string{admissionKey: demoTarget, "example.com/other": "updated"})

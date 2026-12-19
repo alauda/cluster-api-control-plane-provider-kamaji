@@ -15344,10 +15344,11 @@ spec:
     message: cpaas.io/tcp-namespace cannot be combined with spec.deployment.externalClusterReference.
   - expression: |-
       variables.targetNS == object.metadata.namespace || (object.metadata.namespace == 'cpaas-system' &&
-       variables.targetNS == 'hcp-' + object.metadata.name &&
+       variables.targetNS == object.metadata.name &&
+       variables.targetNS != 'default' && !variables.targetNS.startsWith('kube-') &&
        size(variables.targetNS) <= 63 &&
        variables.targetNS.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'))
-    message: Cross-namespace cpaas.io/tcp-namespace requires a KCP in cpaas-system and a valid namespace named hcp-<KCP name>.
+    message: Cross-namespace cpaas.io/tcp-namespace requires a KCP in cpaas-system and a non-reserved namespace matching its name.
   variables:
   - expression: '''cpaas.io/tcp-namespace'''
     name: key
