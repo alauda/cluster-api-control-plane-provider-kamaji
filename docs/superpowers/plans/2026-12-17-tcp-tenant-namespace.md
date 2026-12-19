@@ -13,7 +13,7 @@
 ### 1. Admission and binding
 
 - [x] Add `controllers/tcp_admission_test.go`: run `go test ./controllers -run TestTCPAdmission -count=1` with envtest assets; demonstrate the missing policy. Test real CREATE/UPDATE, including removal of all annotations and coexistence with ECR.
-- [x] Add policy and binding under `config/admission/`, wire into `config/default/kustomization.yaml`. Use `oldObject == null || variables.targetNS == variables.oldTargetNS`, forbid ECR with an explicit target, and restrict cross-namespace placements to cpaas-system → hcp-<KCP name>. Verify Deny and allowed updates, and render with `kubectl kustomize config/default`.
+- [x] Add policy and binding under `config/admission/`, wire into `config/default/kustomization.yaml`. Use `oldObject == null || variables.targetNS == variables.oldTargetNS`, forbid ECR with an explicit target, and restrict cross-namespace placements to cpaas-system → <KCP and Cluster name>. Verify Deny and allowed updates, and render with `kubectl kustomize config/default`.
 
 ### 2. Local TCP lifecycle
 

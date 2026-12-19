@@ -272,9 +272,10 @@ func (r *KamajiControlPlaneReconciler) createOrUpdateTenantControlPlane(ctx cont
 			tcp.Spec.ControlPlane.Deployment.AdditionalContainers = kcp.Spec.Deployment.ExtraContainers
 			tcp.Spec.ControlPlane.Deployment.AdditionalVolumes = kcp.Spec.Deployment.ExtraVolumes
 
-			if kcp.Spec.Deployment.Probes == nil ||
-				kcp.Spec.ApiServer.Probes == nil ||
-				kcp.Spec.ControllerManager.Probes == nil ||
+			// Global defaults and per-component overrides are independently optional.
+			if kcp.Spec.Deployment.Probes == nil &&
+				kcp.Spec.ApiServer.Probes == nil &&
+				kcp.Spec.ControllerManager.Probes == nil &&
 				kcp.Spec.Scheduler.Probes == nil {
 				tcp.Spec.ControlPlane.Deployment.Probes = nil
 			} else {

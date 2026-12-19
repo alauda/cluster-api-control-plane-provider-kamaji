@@ -123,6 +123,9 @@ func (r *KamajiControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	// Never create a tenant TCP until cleanup is protected by a persisted finalizer.
+	if target != kcp.Namespace && target != cluster.Name {
+		return ctrl.Result{}, fmt.Errorf("TCP namespace %q must match owning Cluster %q", target, cluster.Name)
+	}
 	if target != kcp.Namespace && controllerutil.AddFinalizer(&kcp, tcpCleanupFinalizer) {
 		err = r.client.Update(ctx, &kcp)
 		if err != nil {

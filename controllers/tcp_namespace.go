@@ -6,6 +6,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	kamaji "github.com/clastix/kamaji/api/v1alpha1"
@@ -46,7 +47,8 @@ func localTCPNamespace(kcp *v1alpha1.KamajiControlPlane) (string, error) {
 		return kcp.Namespace, nil
 	}
 
-	if kcp.Namespace != platformNamespace || target != "hcp-"+kcp.Name || len(validation.IsDNS1123Label(target)) != 0 {
+	if kcp.Namespace != platformNamespace || target != kcp.Name || len(validation.IsDNS1123Label(target)) != 0 ||
+		target == "default" || strings.HasPrefix(target, "kube-") {
 		return "", fmt.Errorf("invalid TCP target %q for %s/%s", target, kcp.Namespace, kcp.Name)
 	}
 
